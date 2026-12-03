@@ -1,0 +1,32 @@
+# Build products
+/build/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+zephei
+zephei-bench
+
+# Models and data (never commit weights, tokenizers caches, or tensors)
+*.gguf
+*.ggml
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.q4
+*.q5
+*.q8
+/models/
+/model/
+/weights/
+/cache/
+/tmp/
+*.log
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store

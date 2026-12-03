@@ -246,8 +246,6 @@ void z_dequant_row_iq4_xs(const void *restrict vx, float *restrict y, int64_t k)
     }
 }
 
-typedef struct { float d; int8_t qs[Z_QK_K]; int16_t bsums[Z_QK_K/16]; } z_block_q8_K;
-
 void z_quantize_row_q8_K_ref(const float *restrict x, void *restrict vy, int64_t k) {
     z_block_q8_K *y = (z_block_q8_K *)vy;
     const int nb = (int)(k / Z_QK_K);

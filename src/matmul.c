@@ -4,40 +4,62 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void vec_dot_dispatch(int n, float *s, const ZTensor *W, int64_t row, const void *xq) {
+static void quantize_x_q8_k(const float *x, int n, z_block_q8_K *out) {
+    z_quantize_row_q8_K_ref(x, out, n);
+}
+
+static void quantize_x_q8_0(const float *x, int n, z_block_q8_0 *out) {
+    int nb = n / Z_QK8_0;
+    for (int i = 0; i < nb; ++i) {
+        float amax = 0.0f;
+        for (int j = 0; j < Z_QK8_0; ++j) { float v = fabsf(x[i*Z_QK8_0+j]); if (v > amax) amax = v; }
+        float d = amax / 127.0f;
+        float id = d ? 1.0f / d : 0.0f;
+        out[i].d = z_f32_to_fp16(d);
+        for (int j = 0; j < Z_QK8_0; ++j) {
+            int v = (int)roundf(x[i*Z_QK8_0+j] * id);
+            if (v > 127) v = 127;
+            if (v < -127) v = -127;
+            out[i].qs[j] = (uint8_t)(int8_t)v;
+        }
+    }
+}
+
+static void dot_row(int n, float *s, const ZTensor *W, int64_t row, const void *xq, const float *xf32) {
     const void *wrow = z_tensor_row(W, row);
     switch (W->type) {
-        case Z_TYPE_Q8_0: z_vec_dot_q8_0_q8_0(n, s, wrow, xq); break;
-        case Z_TYPE_Q4_K: z_vec_dot_q4_K_q8_K(n, s, wrow, xq); break;
-        case Z_TYPE_Q3_K: z_vec_dot_q3_K_q8_K(n, s, wrow, xq); break;
-        case Z_TYPE_Q6_K: z_vec_dot_q6_K_q8_K(n, s, wrow, xq); break;
-        case Z_TYPE_IQ3_XXS: z_vec_dot_iq3_xxs_q8_K(n, s, wrow, xq); break;
-        case Z_TYPE_IQ4_XS: z_vec_dot_iq4_xs_q8_K(n, s, wrow, xq); break;
+        case Z_TYPE_Q8_0:    z_vec_dot_q8_0_q8_0(n, s, wrow, xq); return;
+        case Z_TYPE_Q4_K:    z_vec_dot_q4_K_q8_K(n, s, wrow, xq); return;
+        case Z_TYPE_Q3_K:    z_vec_dot_q3_K_q8_K(n, s, wrow, xq); return;
+        case Z_TYPE_Q6_K:    z_vec_dot_q6_K_q8_K(n, s, wrow, xq); return;
+        case Z_TYPE_IQ3_XXS: z_vec_dot_iq3_xxs_q8_K(n, s, wrow, xq); return;
+        case Z_TYPE_IQ4_XS:  z_vec_dot_iq4_xs_q8_K(n, s, wrow, xq); return;
         case Z_TYPE_F32: {
             const float *f = (const float *)wrow;
             double acc = 0.0;
-            for (int i = 0; i < n; ++i) acc += (double)f[i] * (double)((const float*)xq)[i]; /* caller may pass f32 */
+            for (int i = 0; i < n; ++i) acc += (double)f[i] * (double)xf32[i];
             *s = (float)acc;
-            break;
+            return;
         }
-        default:
-            /* Fallback: dequantize row and dot with f32 xq interpreted as f32. */
-            {
-                float *tmp = (float *)malloc((size_t)n * sizeof(float));
-                if (!tmp) { *s = 0; return; }
-                /* dispatch dequant by type */
-                switch (W->type) {
-                    case Z_TYPE_Q8_0: z_dequant_row_q8_0(wrow,tmp,n); break;
-                    case Z_TYPE_Q4_K: z_dequant_row_q4_K(wrow,tmp,n); break;
-                    case Z_TYPE_Q3_K: z_dequant_row_q3_K(wrow,tmp,n); break;
-                    case Z_TYPE_Q6_K: z_dequant_row_q6_K(wrow,tmp,n); break;
-                    case Z_TYPE_IQ3_XXS: z_dequant_row_iq3_xxs(wrow,tmp,n); break;
-                    case Z_TYPE_IQ4_XS: z_dequant_row_iq4_xs(wrow,tmp,n); break;
-                    default: memset(tmp,0,(size_t)n*sizeof(float)); break;
-                }
-                double acc=0; for(int i=0;i<n;++i) acc += (double)tmp[i]*(double)((const float*)xq)[i];
-                *s=(float)acc; free(tmp);
+        case Z_TYPE_BF16: {
+            const uint16_t *b = (const uint16_t *)wrow;
+            double acc = 0.0;
+            for (int i = 0; i < n; ++i) {
+                uint32_t u = ((uint32_t)b[i]) << 16;
+                float fv; memcpy(&fv, &u, sizeof(fv));
+                acc += (double)fv * (double)xf32[i];
             }
+            *s = (float)acc;
+            return;
+        }
+        case Z_TYPE_F16: {
+            const z_fp16_t *h = (const z_fp16_t *)wrow;
+            double acc = 0.0;
+            for (int i = 0; i < n; ++i) acc += (double)z_fp16_to_f32(h[i]) * (double)xf32[i];
+            *s = (float)acc;
+            return;
+        }
+        default: *s = 0.0f; return;
     }
 }
 
@@ -47,27 +69,16 @@ void z_matvec_f32(float *restrict y, const ZTensor *W, const float *restrict x, 
                            W->type == Z_TYPE_IQ3_XXS || W->type == Z_TYPE_IQ4_XS);
     void *xq = NULL;
     if (needs_q8k) {
-        int nb = n / Z_QK_K;
-        xq = malloc((size_t)nb * sizeof(z_block_q8_K));
+        xq = malloc((size_t)(n / Z_QK_K) * sizeof(z_block_q8_K));
         if (!xq) return;
-        z_quantize_row_q8_K_ref(x, xq, n);
+        quantize_x_q8_k(x, n, (z_block_q8_K *)xq);
     } else if (W->type == Z_TYPE_Q8_0) {
-        /* quantize x to q8_0 blocks for q8_0 dot? Our dot takes q8_0 blocks. */
-        int nb = n / Z_QK8_0;
-        xq = malloc((size_t)nb * sizeof(z_block_q8_0));
+        xq = malloc((size_t)(n / Z_QK8_0) * sizeof(z_block_q8_0));
         if (!xq) return;
-        /* simple q8_0 quantize */
-        z_block_q8_0 *b = (z_block_q8_0 *)xq;
-        for (int i=0;i<nb;++i) {
-            float amax=0; for(int j=0;j<Z_QK8_0;++j){ float v=fabsf(x[i*Z_QK8_0+j]); if(v>amax)amax=v; }
-            float d=amax/127.0f; float id=d?1.0f/d:0.0f; b[i].d=z_f32_to_fp16(d);
-            for(int j=0;j<Z_QK8_0;++j){ int v=(int)roundf(x[i*Z_QK8_0+j]*id); if(v>127)v=127; if(v<-127)v=-127; b[i].qs[j]=(uint8_t)(int8_t)v; }
-        }
-    } else {
-        xq = (void *)x;
+        quantize_x_q8_0(x, n, (z_block_q8_0 *)xq);
     }
-    for (int64_t r = 0; r < nrows; ++r) vec_dot_dispatch(n, &y[r], W, r, xq);
-    if (needs_q8k || W->type == Z_TYPE_Q8_0) free(xq);
+    for (int64_t r = 0; r < nrows; ++r) dot_row(n, &y[r], W, r, xq, x);
+    free(xq);
 }
 
 void z_matvec_f32_rows(float *restrict y, const ZTensor *W, const float *restrict x,
@@ -77,23 +88,14 @@ void z_matvec_f32_rows(float *restrict y, const ZTensor *W, const float *restric
                            W->type == Z_TYPE_IQ3_XXS || W->type == Z_TYPE_IQ4_XS);
     void *xq = NULL;
     if (needs_q8k) {
-        int nb = n / Z_QK_K;
-        xq = malloc((size_t)nb * sizeof(z_block_q8_K));
+        xq = malloc((size_t)(n / Z_QK_K) * sizeof(z_block_q8_K));
         if (!xq) return;
-        z_quantize_row_q8_K_ref(x, xq, n);
+        quantize_x_q8_k(x, n, (z_block_q8_K *)xq);
     } else if (W->type == Z_TYPE_Q8_0) {
-        int nb = n / Z_QK8_0;
-        xq = malloc((size_t)nb * sizeof(z_block_q8_0));
+        xq = malloc((size_t)(n / Z_QK8_0) * sizeof(z_block_q8_0));
         if (!xq) return;
-        z_block_q8_0 *b = (z_block_q8_0 *)xq;
-        for (int i=0;i<nb;++i) {
-            float amax=0; for(int j=0;j<Z_QK8_0;++j){ float v=fabsf(x[i*Z_QK8_0+j]); if(v>amax)amax=v; }
-            float d=amax/127.0f; float id=d?1.0f/d:0.0f; b[i].d=z_f32_to_fp16(d);
-            for(int j=0;j<Z_QK8_0;++j){ int v=(int)roundf(x[i*Z_QK8_0+j]*id); if(v>127)v=127; if(v<-127)v=-127; b[i].qs[j]=(uint8_t)(int8_t)v; }
-        }
-    } else {
-        xq = (void *)x;
+        quantize_x_q8_0(x, n, (z_block_q8_0 *)xq);
     }
-    for (int64_t i = 0; i < nrows; ++i) vec_dot_dispatch(n, &y[i], W, rows[i], xq);
-    if (needs_q8k || W->type == Z_TYPE_Q8_0) free(xq);
+    for (int64_t i = 0; i < nrows; ++i) dot_row(n, &y[i], W, rows[i], xq, x);
+    free(xq);
 }

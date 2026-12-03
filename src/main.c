@@ -1,16 +1,21 @@
 #include "gguf.h"
 #include "qwen35.h"
+#include "tokenizer.h"
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void usage(const char *prog) {
     fprintf(stderr,
             "Usage:\n"
-            "  %s info <model.gguf>     Print GGUF metadata and tensor summary\n"
-            "  %s tensor <model.gguf> <name>  Show one tensor's layout\n",
-            prog, prog);
+            "  %s info <model.gguf>                    Print GGUF metadata and tensor summary\n"
+            "  %s model <model.gguf>                   Print parsed Qwen3.5 model summary\n"
+            "  %s tensor <model.gguf> <name>           Show one tensor's layout\n"
+            "  %s tensors <model.gguf> [prefix]        List tensors\n"
+            "  %s tokenize <model.gguf> <text>         Tokenize text\n",
+            prog, prog, prog, prog, prog);
 }
 
 static int cmd_info(const char *path) {
@@ -86,6 +91,36 @@ static int cmd_tensor(const char *path, const char *name) {
     return 0;
 }
 
+static int cmd_tokenize(const char *path, const char *text) {
+    ZGguf g;
+    char err[512];
+    if (gguf_open(path, &g, err, sizeof(err)) != 0) {
+        fprintf(stderr, "zephei: %s: %s\n", path, err);
+        return 1;
+    }
+    ZTokenizer tok;
+    if (z_tokenizer_load(&g, &tok, err, sizeof(err)) != 0) {
+        fprintf(stderr, "zephei: tokenizer: %s\n", err);
+        gguf_close(&g);
+        return 1;
+    }
+    int32_t ids[4096];
+    int n = z_tokenize(&tok, text, ids, 4096, false);
+    printf("[");
+    for (int i = 0; i < n; ++i) {
+        printf("%s%d", i ? ", " : "", ids[i]);
+    }
+    printf("]\n");
+    for (int i = 0; i < n; ++i) {
+        char *piece = z_token_to_piece(&tok, ids[i]);
+        printf("%d\t%s\n", ids[i], piece ? piece : "");
+        free(piece);
+    }
+    z_tokenizer_free(&tok);
+    gguf_close(&g);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         usage(argv[0]);
@@ -98,6 +133,7 @@ int main(int argc, char **argv) {
         const char *prefix = argc >= 4 ? argv[3] : NULL;
         return cmd_tensors(argv[2], prefix);
     }
+    if (strcmp(argv[1], "tokenize") == 0 && argc == 4) return cmd_tokenize(argv[2], argv[3]);
     usage(argv[0]);
     return 2;
 }

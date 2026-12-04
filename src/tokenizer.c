@@ -185,24 +185,103 @@ int z_tokenize(const ZTokenizer *t, const char *text, int32_t *out, int max_out,
 
     const char *p = text;
     while (*p && n < max_out) {
+        /* try special token match: <|...|> or <...> patterns */
+        if (*p == '<') {
+            const char *q = p + 1;
+            while (*q && *q != '>' && (q - p) < 64) q++;
+            if (*q == '>') {
+                size_t slen = (size_t)(q + 1 - p);
+                int sid = lookup_token(t, p, slen);
+                if (sid >= 0) { out[n++] = sid; p = q + 1; continue; }
+            }
+        }
         const char *start = p;
         /* One coarse piece: consume leading spaces as part of next token or as own piece */
         if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
-            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-            /* keep whitespace attached to following word if any */
-            if (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
-                while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+            while (*p == ' ' && *(p+1) == ' ') p++; /* keep spaces grouped but not infinitely */
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+                /* emit whitespace run as its own piece if followed by whitespace/control */
+                if ((*p == '\n') || (*p == '\r')) { p++; break; }
+                p++;
+                break;
+            }
+            /* attach following word */
+            if (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '<') {
+                while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '<') p++;
             }
         } else {
-            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '<') p++;
         }
         size_t len = (size_t)(p - start);
+        if (len == 0) { /* avoid infinite loop */ p++; continue; }
         n += bpe_encode_piece(t, start, len, out + n, max_out - n);
     }
     return n;
 }
 
+static uint32_t bpe_cp_to_byte(uint32_t cp, int *ok) {
+    /* GPT-2 bytes_to_unicode reverse: unicode codepoint -> byte */
+    *ok = 1;
+    if (cp >= 33 && cp <= 126) return cp;
+    if (cp >= 161 && cp <= 172) return cp;
+    if (cp >= 174 && cp <= 255) return cp;
+    /* mapped range starts at 256 */
+    if (cp >= 256 && cp <= 288) {
+        /* 256->0(0),257->1..280->32? build explicitly */
+    }
+    /* explicit table for the 68 mapped codepoints */
+    static const uint16_t map_cp[] = {
+        256,257,258,259,260,261,262,263,264,265,266,267,268,269,270,271,272,273,274,275,276,277,278,279,280,281,282,283,284,285,286,287,288,289,290,291,292,293,294,295,296,297,298,299,300,301,302,303,304,305,306,307,308,309,310,311,312,313,314,315,316,317,318,319,320,321,322,323
+    };
+    static const unsigned char map_b[] = {
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,173
+    };
+    for (int i = 0; i < 68; ++i) if (map_cp[i] == (uint16_t)cp) return map_b[i];
+    *ok = 0;
+    return 0;
+}
+
+static uint32_t utf8_next(const char **p) {
+    const unsigned char *s = (const unsigned char *)*p;
+    if (*s == 0) return 0;
+    uint32_t cp = 0; int n = 0;
+    if (s[0] < 0x80) { cp = s[0]; n = 1; }
+    else if ((s[0] & 0xE0) == 0xC0) { cp = s[0] & 0x1F; n = 2; }
+    else if ((s[0] & 0xF0) == 0xE0) { cp = s[0] & 0x0F; n = 3; }
+    else if ((s[0] & 0xF8) == 0xF0) { cp = s[0] & 0x07; n = 4; }
+    else { *p += 1; return 0xFFFD; }
+    for (int i = 1; i < n; ++i) {
+        if ((s[i] & 0xC0) != 0x80) { *p += 1; return 0xFFFD; }
+        cp = (cp << 6) | (s[i] & 0x3F);
+    }
+    *p += n;
+    return cp;
+}
+
 char *z_token_to_piece(const ZTokenizer *t, int32_t id) {
     if (!t || id < 0 || (uint32_t)id >= t->n_vocab) return z_strdup("");
-    return z_strdup(t->tokens[id]);
+    const char *s = t->tokens[id];
+    /* decode GPT-2 byte BPE to UTF-8 bytes */
+    size_t len = strlen(s);
+    char *out = (char *)malloc(len * 4 + 1);
+    if (!out) return z_strdup(s);
+    size_t o = 0;
+    const char *p = s;
+    while (*p) {
+        const char *prev = p;
+        uint32_t cp = utf8_next(&p);
+        if (cp == 0) break;
+        int ok = 0;
+        uint32_t b = bpe_cp_to_byte(cp, &ok);
+        if (ok) {
+            out[o++] = (char)(unsigned char)b;
+        } else {
+            /* passthrough original UTF-8 bytes */
+            size_t n = (size_t)(p - prev);
+            memcpy(out + o, prev, n);
+            o += n;
+        }
+    }
+    out[o] = 0;
+    return out;
 }

@@ -275,37 +275,77 @@ void z_quantize_row_q8_K_ref(const float *restrict x, void *restrict vy, int64_t
 
 static void dot_dequant_ref(int n, float *restrict s, const void *restrict vx, const void *restrict vy,
                             void (*deq)(const void*, float*, int64_t)) {
-    /* Reference: dequant x, quantize/dequant not needed for y assumed f32? No, vy is q8_K blocks for K-quants.
-       For simplicity in bootstrap, dequant both to f32 and dot. */
-    (void)vy;
-    float *tmpx = (float *)malloc((size_t)n * sizeof(float));
-    float *tmpy = (float *)malloc((size_t)n * sizeof(float));
-    if (!tmpx || !tmpy) { free(tmpx); free(tmpy); *s = 0; return; }
-    deq(vx, tmpx, n);
-    /* vy is block_q8_K; dequant it */
+    float tmpx[8192];
+    float *px = tmpx;
+    float *heap = NULL;
+    if (n > 8192) { heap = (float*)malloc((size_t)n*sizeof(float)); if(!heap){*s=0;return;} px=heap; }
+    deq(vx, px, n);
     const z_block_q8_K *by = (const z_block_q8_K *)vy;
     int nb = n / Z_QK_K;
+    float acc = 0.0f;
     for (int i = 0; i < nb; ++i) {
-        for (int j = 0; j < Z_QK_K; ++j) tmpy[i*Z_QK_K + j] = by[i].d * (float)by[i].qs[j];
+        const float d = by[i].d;
+        const int8_t *qs = by[i].qs;
+        const int base = i * Z_QK_K;
+#if defined(__AVX2__)
+        __m256 vacc = _mm256_setzero_ps();
+        for (int j = 0; j < Z_QK_K; j += 16) {
+            /* load 16 int8 -> 16 int32 -> 16 float */
+            __m128i q8 = _mm_loadu_si128((const __m128i*)(qs + j));
+            __m256i q32lo = _mm256_cvtepi8_epi32(q8);
+            __m128i q8hi = _mm_srli_si128(q8, 8);
+            __m256i q32hi = _mm256_cvtepi8_epi32(q8hi);
+            __m256 qf0 = _mm256_cvtepi32_ps(q32lo);
+            __m256 qf1 = _mm256_cvtepi32_ps(q32hi);
+            __m256 xf0 = _mm256_loadu_ps(px + base + j);
+            __m256 xf1 = _mm256_loadu_ps(px + base + j + 8);
+            vacc = _mm256_fmadd_ps(xf0, qf0, vacc);
+            vacc = _mm256_fmadd_ps(xf1, qf1, vacc);
+        }
+        __m128 lo = _mm256_castps256_ps128(vacc);
+        __m128 hi = _mm256_extractf128_ps(vacc, 1);
+        __m128 sum = _mm_add_ps(lo, hi);
+        sum = _mm_hadd_ps(sum, sum);
+        sum = _mm_hadd_ps(sum, sum);
+        acc += d * _mm_cvtss_f32(sum);
+#else
+        float sumi = 0.0f;
+        for (int j = 0; j < Z_QK_K; ++j) sumi += px[base + j] * (float)qs[j];
+        acc += d * sumi;
+#endif
     }
-    double acc = 0.0;
-    for (int i = 0; i < n; ++i) acc += (double)tmpx[i] * (double)tmpy[i];
-    *s = (float)acc;
-    free(tmpx); free(tmpy);
+    *s = acc;
+    free(heap);
 }
 
 void z_vec_dot_q8_0_q8_0(int n, float *restrict s, const void *restrict vx, const void *restrict vy) {
-    /* vy is q8_0 here? keep simple: dequant both q8_0 */
     const z_block_q8_0 *x = (const z_block_q8_0 *)vx;
     const z_block_q8_0 *y = (const z_block_q8_0 *)vy;
     const int nb = n / Z_QK8_0;
-    double acc = 0.0;
+    float acc = 0.0f;
     for (int i = 0; i < nb; ++i) {
         int sumi = 0;
+#if defined(__AVX2__)
+        __m256i vxv = _mm256_loadu_si256((const __m256i*)x[i].qs);
+        __m256i vyv = _mm256_loadu_si256((const __m256i*)y[i].qs);
+        __m256i mx0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vxv));
+        __m256i my0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vyv));
+        __m256i p = _mm256_madd_epi16(mx0,my0);
+        __m256i mx1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vxv,1));
+        __m256i my1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vyv,1));
+        p = _mm256_add_epi32(p, _mm256_madd_epi16(mx1,my1));
+        __m128i lo = _mm256_castsi256_si128(p);
+        __m128i hi = _mm256_extracti128_si256(p,1);
+        __m128i sum = _mm_add_epi32(lo,hi);
+        sum = _mm_hadd_epi32(sum,sum);
+        sum = _mm_hadd_epi32(sum,sum);
+        sumi = _mm_cvtsi128_si32(sum);
+#else
         for (int j = 0; j < Z_QK8_0; ++j) sumi += (int)(int8_t)x[i].qs[j] * (int)(int8_t)y[i].qs[j];
-        acc += (double)z_fp16_to_f32(x[i].d) * (double)z_fp16_to_f32(y[i].d) * (double)sumi;
+#endif
+        acc += z_fp16_to_f32(x[i].d) * z_fp16_to_f32(y[i].d) * (float)sumi;
     }
-    *s = (float)acc;
+    *s = acc;
 }
 void z_vec_dot_q4_K_q8_K(int n, float *restrict s, const void *restrict vx, const void *restrict vy) { dot_dequant_ref(n,s,vx,vy,z_dequant_row_q4_K); }
 void z_vec_dot_q3_K_q8_K(int n, float *restrict s, const void *restrict vx, const void *restrict vy) { dot_dequant_ref(n,s,vx,vy,z_dequant_row_q3_K); }

@@ -148,6 +148,10 @@ void z_matvec_f32_pre_serial(float *restrict y, const ZTensor *W, const void *xq
     matvec_rows_serial(y, W, xq, xf32, nrows);
 }
 
+void z_dot_row_f32(float *restrict out, const ZTensor *W, int64_t row, const void *xq, const float *xf32) {
+    dot_row((int)z_tensor_cols(W), out, W, row, xq, xf32);
+}
+
 void z_matvec_f32(float *restrict y, const ZTensor *W, const float *restrict x, int64_t nrows) {
     const int n = (int)z_tensor_cols(W);
     z_block_q8_K xqk_stack[32];

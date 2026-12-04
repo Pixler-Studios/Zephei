@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <omp.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -570,9 +571,7 @@ static void forward_ffn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
     ZTensor Wrouter = z_tensor_from_gguf(e->gguf, b->ffn_gate_inp);
     float *router_logits = e->router_logits;
     z_matvec_f32(router_logits, &Wrouter, normed, n_expert);
-    /* softmax over all experts */
     softmax_f32(router_logits, n_expert);
-    /* top-k */
     int topk[8]; float topw[8];
     for (int k = 0; k < n_used; ++k) { topk[k] = -1; topw[k] = -1e30f; }
     for (int i = 0; i < n_expert; ++i) {
@@ -581,51 +580,62 @@ static void forward_ffn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
         for (int j = 1; j < n_used; ++j) if (topw[j] < topw[minj]) minj = j;
         if (v > topw[minj]) { topw[minj] = v; topk[minj] = i; }
     }
-    /* renormalize selected weights */
     float wsum = 0.0f;
     for (int k = 0; k < n_used; ++k) wsum += topw[k];
     if (wsum > 0) for (int k = 0; k < n_used; ++k) topw[k] /= wsum;
 
-    /* routed experts */
     ZTensor Wg = z_tensor_from_gguf(e->gguf, b->ffn_gate_exps);
     ZTensor Wu = z_tensor_from_gguf(e->gguf, b->ffn_up_exps);
     ZTensor Wd = z_tensor_from_gguf(e->gguf, b->ffn_down_exps);
     float *moe_out = e->moe_out;
     memset(moe_out, 0, (size_t)n_embd * sizeof(float));
 
-    /* Pre-quantize normed once for gate/up (same type expected for both). */
     size_t xq_norm_n = z_quantize_for_matvec(&Wg, normed, e->xq_buf, e->xq_buf_cap);
     const void *xq_norm = (xq_norm_n > 0) ? e->xq_buf : (const void *)normed;
 
-    /* Parallelize across experts (each expert is independent) to avoid OMP
-     * fork/join per small matvec. */
     int nth = z_get_threads(); if (nth < 1) nth = 1;
-    /* per-expert outputs: [n_used][n_embd] */
-    float *eouts = e->xb2; /* [n_used * n_embd] scratch, safe: xb2 not used during MoE */
-    #pragma omp parallel for schedule(static) num_threads(nth) if(n_used > 1)
-    for (int k = 0; k < n_used; ++k) {
-        int ex = topk[k];
-        const uint8_t *gbase = (const uint8_t *)Wg.data + (size_t)ex * (size_t)Wg.nb[2];
-        const uint8_t *ubase = (const uint8_t *)Wu.data + (size_t)ex * (size_t)Wu.nb[2];
-        const uint8_t *dbase = (const uint8_t *)Wd.data + (size_t)ex * (size_t)Wd.nb[2];
-        ZTensor Wge = Wg; Wge.data = gbase; Wge.ne[2] = 1;
-        ZTensor Wue = Wu; Wue.data = ubase; Wue.ne[2] = 1;
-        ZTensor Wde = Wd; Wde.data = dbase; Wde.ne[2] = 1;
-        float lgtmp[1024];
-        float lutmp[1024];
-        float latmp[1024];
-        float *ldtmp = eouts + (size_t)k * n_embd; /* use as temp down output */
-        z_matvec_f32_pre_serial(lgtmp, &Wge, xq_norm, normed, ff_dim);
-        z_matvec_f32_pre_serial(lutmp, &Wue, xq_norm, normed, ff_dim);
-        ffn_silu(latmp, lgtmp, lutmp, ff_dim);
-        z_block_q8_K xq_act_buf[8]; /* ff_dim up to 2048 */
-        size_t xq_act_n = z_quantize_for_matvec(&Wde, latmp, xq_act_buf, sizeof(xq_act_buf));
-        const void *xq_act = (xq_act_n > 0) ? (const void *)xq_act_buf : (const void *)latmp;
-        z_matvec_f32_pre_serial(ldtmp, &Wde, xq_act, latmp, (int64_t)n_embd);
-        float w = topw[k];
-        for (uint32_t i = 0; i < n_embd; ++i) ldtmp[i] *= w;
+    float *eouts = e->xb2; /* [n_used * n_embd] scratch */
+
+    float lgtmp[1024];
+    float lutmp[1024];
+    float latmp[1024];
+    z_block_q8_K xq_act_buf[8];
+    size_t xq_act_n = 0;
+    #pragma omp parallel num_threads(nth) if(nth > 1)
+    {
+        for (int k = 0; k < n_used; ++k) {
+            int ex = topk[k];
+            const uint8_t *gbase = (const uint8_t *)Wg.data + (size_t)ex * (size_t)Wg.nb[2];
+            const uint8_t *ubase = (const uint8_t *)Wu.data + (size_t)ex * (size_t)Wu.nb[2];
+            const uint8_t *dbase = (const uint8_t *)Wd.data + (size_t)ex * (size_t)Wd.nb[2];
+            ZTensor Wge = Wg; Wge.data = gbase; Wge.ne[2] = 1;
+            ZTensor Wue = Wu; Wue.data = ubase; Wue.ne[2] = 1;
+            ZTensor Wde = Wd; Wde.data = dbase; Wde.ne[2] = 1;
+            float *ldtmp = eouts + (size_t)k * n_embd;
+
+            #pragma omp for schedule(static)
+            for (int64_t r = 0; r < ff_dim; ++r) z_dot_row_f32(&lgtmp[r], &Wge, r, xq_norm, normed);
+            #pragma omp for schedule(static)
+            for (int64_t r = 0; r < ff_dim; ++r) z_dot_row_f32(&lutmp[r], &Wue, r, xq_norm, normed);
+
+            #pragma omp single
+            {
+                ffn_silu(latmp, lgtmp, lutmp, ff_dim);
+                xq_act_n = z_quantize_for_matvec(&Wde, latmp, xq_act_buf, sizeof(xq_act_buf));
+            }
+            /* implicit barrier after single */
+
+            const void *xq_act = (xq_act_n > 0) ? (const void *)xq_act_buf : (const void *)latmp;
+            #pragma omp for schedule(static)
+            for (int64_t r = 0; r < (int64_t)n_embd; ++r) z_dot_row_f32(&ldtmp[r], &Wde, r, xq_act, latmp);
+
+            float w = topw[k];
+            #pragma omp for schedule(static)
+            for (int64_t i = 0; i < (int64_t)n_embd; ++i) ldtmp[i] *= w;
+        }
     }
-    /* reduce */
+
+    /* reduce (serial, small) */
     for (int k = 0; k < n_used; ++k) {
         float *eo = eouts + (size_t)k * n_embd;
         for (uint32_t i = 0; i < n_embd; ++i) moe_out[i] += eo[i];
@@ -645,7 +655,6 @@ static void forward_ffn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
         size_t xq_sd_n = z_quantize_for_matvec(&Wds, atmp, e->xq_buf, e->xq_buf_cap);
         const void *xq_sd = (xq_sd_n > 0) ? e->xq_buf : (const void *)atmp;
         z_matvec_f32_pre(dtmp, &Wds, xq_sd, atmp, (int64_t)n_embd);
-        /* shared expert gate */
         float sg = 0.0f;
         ZTensor Wsg = z_tensor_from_gguf(e->gguf, b->ffn_gate_inp_shexp);
         z_matvec_f32(&sg, &Wsg, normed, 1);

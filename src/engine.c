@@ -297,13 +297,13 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
     }
 
 
-    /* gated delta net recurrence: state [n_v_heads, head_v_dim, head_v_dim] */
+    /* gated delta net recurrence: state [n_v_heads, head_v_dim, head_k_dim] */
     float *state = rs->state;
     float *output = e->qkv; /* reuse for output [4096] */
     const float scale = 1.0f / sqrtf((float)head_v_dim);
     for (int hv = 0; hv < n_v_heads; ++hv) {
         int hk = hv / (n_v_heads / n_k_heads); /* GQA: 32 v heads / 16 k heads = 2 */
-        float *s = state + (size_t)hv * head_v_dim * head_v_dim;
+        float *s = state + (size_t)hv * head_v_dim * head_k_dim;
         const float *q = q_conv + hk * head_k_dim;
         const float *k = k_conv + hk * head_k_dim;
         const float *v = v_conv + hv * head_v_dim;
@@ -311,17 +311,17 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
         float bb = beta[hv];
         /* decay */
         float decay = expf(bg);
-        for (int i = 0; i < head_v_dim * head_v_dim; ++i) s[i] *= decay;
+        for (int i = 0; i < head_v_dim * head_k_dim; ++i) s[i] *= decay;
         /* delta[j] = (v[j] - sum_i s[j*d+i]*k[i]) * beta */
         for (int j = 0; j < head_v_dim; ++j) {
             float sum = 0.0f;
-            float *sj = s + j * head_v_dim;
-            for (int i = 0; i < head_v_dim; ++i) sum += sj[i] * k[i];
+            float *sj = s + j * head_k_dim;
+            for (int i = 0; i < head_k_dim; ++i) sum += sj[i] * k[i];
             float delta = (v[j] - sum) * bb;
-            for (int i = 0; i < head_v_dim; ++i) sj[i] += k[i] * delta;
+            for (int i = 0; i < head_k_dim; ++i) sj[i] += k[i] * delta;
             /* output[j] = sum_i s[j*d+i] * q[i] * scale */
             float o = 0.0f;
-            for (int i = 0; i < head_v_dim; ++i) o += sj[i] * q[i];
+            for (int i = 0; i < head_k_dim; ++i) o += sj[i] * q[i];
             output[hv * head_v_dim + j] = o * scale;
         }
     }

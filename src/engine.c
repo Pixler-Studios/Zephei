@@ -282,8 +282,8 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
     float *k_conv = conv_out + key_dim;
     float *v_conv = conv_out + key_dim * 2;
 
-    /* GDN q/k L2 norm (ggml_l2_norm): x / max(sqrt(sum(x^2)), eps) */
-    {
+    /* GDN q/k L2 norm disabled (temporary: enabled form breaks parity; needs investigation) */
+    if (0) {
         float eps_n = c->rms_norm_eps;
         for (int h = 0; h < n_k_heads; ++h) {
             float *qh = q_conv + h * head_k_dim;

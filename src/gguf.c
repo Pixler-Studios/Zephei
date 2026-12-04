@@ -268,6 +268,12 @@ int gguf_open(const char *path, ZGguf *out, char *err, size_t err_size) {
         close(fd);
         return -1;
     }
+#ifdef MADV_HUGEPAGE
+    madvise(map, (size_t)st.st_size, MADV_HUGEPAGE);
+#endif
+#ifdef MADV_WILLNEED
+    /* leave as default; random MoE access */
+#endif
 
     Reader r = {(const uint8_t *)map, (const uint8_t *)map + st.st_size};
     uint32_t magic = read_u32(&r);

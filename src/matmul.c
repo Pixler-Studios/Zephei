@@ -6,7 +6,12 @@
 #include <string.h>
 
 static int g_threads = 1;
-void z_set_threads(int n) { g_threads = (n > 0) ? n : 1; }
+void z_set_threads(int n) {
+    g_threads = (n > 0) ? n : 1;
+    /* reduce OMP fork/join overhead for many small matvecs */
+    setenv("OMP_WAIT_POLICY", "ACTIVE", 0);
+    setenv("OMP_PROC_BIND", "close", 0);
+}
 int z_get_threads(void) { return g_threads; }
 
 static void quantize_x_q8_k(const float *x, int n, z_block_q8_K *out) {
@@ -88,35 +93,59 @@ static void dot_row(int n, float *s, const ZTensor *W, int64_t row, const void *
     }
 }
 
+static void matvec_rows_serial(float *restrict y, const ZTensor *W, const void *xq, const float *xf32, int64_t nrows) {
+    const int n = (int)z_tensor_cols(W);
+    if (W->type == Z_TYPE_Q8_0) {
+        for (int64_t r = 0; r < nrows; ++r) z_vec_dot_q8_0_q8_0(n, &y[r], z_tensor_row(W,r), xq);
+    } else if (W->type == Z_TYPE_Q6_K) {
+        for (int64_t r = 0; r < nrows; ++r) z_vec_dot_q6_K_q8_K(n, &y[r], z_tensor_row(W,r), xq);
+    } else if (W->type == Z_TYPE_IQ4_XS) {
+        for (int64_t r = 0; r < nrows; ++r) z_vec_dot_iq4_xs_q8_K(n, &y[r], z_tensor_row(W,r), xq);
+    } else if (W->type == Z_TYPE_IQ3_XXS) {
+        for (int64_t r = 0; r < nrows; ++r) z_vec_dot_iq3_xxs_q8_K(n, &y[r], z_tensor_row(W,r), xq);
+    } else if (W->type == Z_TYPE_Q4_K) {
+        for (int64_t r = 0; r < nrows; ++r) z_vec_dot_q4_K_q8_K(n, &y[r], z_tensor_row(W,r), xq);
+    } else if (W->type == Z_TYPE_Q3_K) {
+        for (int64_t r = 0; r < nrows; ++r) z_vec_dot_q3_K_q8_K(n, &y[r], z_tensor_row(W,r), xq);
+    } else {
+        for (int64_t r = 0; r < nrows; ++r) dot_row(n, &y[r], W, r, xq, xf32);
+    }
+}
+
 static void matvec_rows_inner(float *restrict y, const ZTensor *W, const void *xq, const float *xf32, int64_t nrows) {
     const int n = (int)z_tensor_cols(W);
     int nth = g_threads; if (nth < 1) nth = 1;
+    if (nth == 1 || nrows <= 256) { matvec_rows_serial(y, W, xq, xf32, nrows); return; }
     if (W->type == Z_TYPE_Q8_0) {
-        #pragma omp parallel for schedule(static) num_threads(nth) if(nrows > 256)
+        #pragma omp parallel for schedule(static) num_threads(nth)
         for (int64_t r = 0; r < nrows; ++r) z_vec_dot_q8_0_q8_0(n, &y[r], z_tensor_row(W,r), xq);
     } else if (W->type == Z_TYPE_Q6_K) {
-        #pragma omp parallel for schedule(static) num_threads(nth) if(nrows > 256)
+        #pragma omp parallel for schedule(static) num_threads(nth)
         for (int64_t r = 0; r < nrows; ++r) z_vec_dot_q6_K_q8_K(n, &y[r], z_tensor_row(W,r), xq);
     } else if (W->type == Z_TYPE_IQ4_XS) {
-        #pragma omp parallel for schedule(static) num_threads(nth) if(nrows > 256)
+        #pragma omp parallel for schedule(static) num_threads(nth)
         for (int64_t r = 0; r < nrows; ++r) z_vec_dot_iq4_xs_q8_K(n, &y[r], z_tensor_row(W,r), xq);
     } else if (W->type == Z_TYPE_IQ3_XXS) {
-        #pragma omp parallel for schedule(static) num_threads(nth) if(nrows > 256)
+        #pragma omp parallel for schedule(static) num_threads(nth)
         for (int64_t r = 0; r < nrows; ++r) z_vec_dot_iq3_xxs_q8_K(n, &y[r], z_tensor_row(W,r), xq);
     } else if (W->type == Z_TYPE_Q4_K) {
-        #pragma omp parallel for schedule(static) num_threads(nth) if(nrows > 256)
+        #pragma omp parallel for schedule(static) num_threads(nth)
         for (int64_t r = 0; r < nrows; ++r) z_vec_dot_q4_K_q8_K(n, &y[r], z_tensor_row(W,r), xq);
     } else if (W->type == Z_TYPE_Q3_K) {
-        #pragma omp parallel for schedule(static) num_threads(nth) if(nrows > 256)
+        #pragma omp parallel for schedule(static) num_threads(nth)
         for (int64_t r = 0; r < nrows; ++r) z_vec_dot_q3_K_q8_K(n, &y[r], z_tensor_row(W,r), xq);
     } else {
-        #pragma omp parallel for schedule(static) num_threads(nth) if(nrows > 256)
+        #pragma omp parallel for schedule(static) num_threads(nth)
         for (int64_t r = 0; r < nrows; ++r) dot_row(n, &y[r], W, r, xq, xf32);
     }
 }
 
 void z_matvec_f32_pre(float *restrict y, const ZTensor *W, const void *xq, const float *xf32, int64_t nrows) {
     matvec_rows_inner(y, W, xq, xf32, nrows);
+}
+
+void z_matvec_f32_pre_serial(float *restrict y, const ZTensor *W, const void *xq, const float *xf32, int64_t nrows) {
+    matvec_rows_serial(y, W, xq, xf32, nrows);
 }
 
 void z_matvec_f32(float *restrict y, const ZTensor *W, const float *restrict x, int64_t nrows) {

@@ -135,6 +135,15 @@ static void rms_norm_inplace(float *x, const float *w, size_t n, float eps) {
     for (size_t i = 0; i < n; ++i) x[i] = x[i] * ss * w[i];
 }
 
+static void dbg_stats(const char *name, const float *x, int n) {
+    if (!getenv("ZDBG")) return;
+    double sum=0,sum2=0,mn=1e30,mx=-1e30;
+    for(int i=0;i<n;i++){ double v=x[i]; sum+=v; sum2+=v*v; if(v<mn)mn=v; if(v>mx)mx=v; }
+    double mean=sum/n, rms=sqrt(sum2/n);
+    fprintf(stderr,"Z %s\t[%d]\tmean=%.8g rms=%.8g min=%.8g max=%.8g\tv0=%.8g v1=%.8g v2=%.8g\n",
+        name,n,mean,rms,mn,mx,n>0?x[0]:0,n>1?x[1]:0,n>2?x[2]:0);
+}
+
 static void rms_norm_f32(float *out, const float *x, const float *w, size_t n, float eps) {
     float ss = 0.0f;
     for (size_t i = 0; i < n; ++i) ss += x[i] * x[i];
@@ -212,17 +221,20 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
 
     float *normed = e->xb;
     rms_norm_f32(normed, e->x, e->attn_norm_w + (size_t)il * n_embd, n_embd, c->rms_norm_eps);
+    if(getenv("ZDBG") && il==0) { char nm[64]; snprintf(nm,sizeof(nm),"attn_norm-%d",il); dbg_stats(nm,normed,n_embd); }
 
     /* QKV mixed = W_qkv * normed, shape [8192] */
     float *qkv_mixed = e->qkv; /* 8192 */
     ZTensor Wqkv = z_tensor_from_gguf(e->gguf, b->attn_qkv);
     z_matvec_f32(qkv_mixed, &Wqkv, normed, conv_channels);
+    if(getenv("ZDBG") && il==0) { char nm[64]; snprintf(nm,sizeof(nm),"linear_attn_qkv_mixed-%d",il); dbg_stats(nm,qkv_mixed,conv_channels); }
 
 
     /* z gate = W_gate * normed, shape [4096] */
     float *z_gate = e->gate_buf; /* 4096 used */
     ZTensor Wgate = z_tensor_from_gguf(e->gguf, b->attn_gate);
     z_matvec_f32(z_gate, &Wgate, normed, value_dim);
+    if(getenv("ZDBG") && il==0) { fprintf(stderr,"Z gate0=%g gate1=%g gate2=%g normed0=%g normed1=%g\n", z_gate[0], z_gate[1], z_gate[2], normed[0], normed[1]); }
 
 
     /* beta, alpha */
@@ -282,16 +294,16 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
     float *k_conv = conv_out + key_dim;
     float *v_conv = conv_out + key_dim * 2;
 
-    /* GDN q/k L2 norm disabled (temporary: enabled form breaks parity; needs investigation) */
-    if (0) {
-        float eps_n = c->rms_norm_eps;
+    /* GDN q/k L2 norm: x / sqrt(sum(x^2) + eps) (no weights). ref build_gdn_l2_norm */
+    {
+        const float eps_n = c->rms_norm_eps;
         for (int h = 0; h < n_k_heads; ++h) {
             float *qh = q_conv + h * head_k_dim;
             float *kh = k_conv + h * head_k_dim;
             double ssq = 0.0, ssk = 0.0;
             for (int i = 0; i < head_k_dim; ++i) { ssq += (double)qh[i] * (double)qh[i]; ssk += (double)kh[i] * (double)kh[i]; }
-            float nq = 1.0f / fmaxf(sqrtf((float)ssq), eps_n);
-            float nk = 1.0f / fmaxf(sqrtf((float)ssk), eps_n);
+            float nq = 1.0f / sqrtf((float)ssq + eps_n);
+            float nk = 1.0f / sqrtf((float)ssk + eps_n);
             for (int i = 0; i < head_k_dim; ++i) { qh[i] = qh[i] * nq; kh[i] = kh[i] * nk; }
         }
     }
@@ -327,6 +339,8 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
     }
 
 
+    if(getenv("ZDBG") && il==0) { char nm[64]; snprintf(nm,sizeof(nm),"attn_output-%d",il); dbg_stats(nm,output,(int)value_dim); }
+
     /* gated norm: norm(output, ssm_norm) * silu(z_gate) per head */
     ZTensor Wsn = z_tensor_from_gguf(e->gguf, b->ssm_norm);
     float snw[128];
@@ -339,16 +353,22 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
         float ss = 0.0f;
         for (int i = 0; i < head_v_dim; ++i) ss += oh[i] * oh[i];
         ss = 1.0f / sqrtf(ss / (float)head_v_dim + c->rms_norm_eps);
+        if(getenv("ZDBG") && il==0 && hv==0) {
+            fprintf(stderr,"Z GDN gate0 z0=%g silu(z0)=%g snw0=%g oh0=%g ss=%g out0=%g\n", zh[0], silu_f(zh[0]), snw[0], oh[0], ss, (oh[0]*ss*snw[0])*silu_f(zh[0]));
+        }
         for (int i = 0; i < head_v_dim; ++i) ah[i] = (oh[i] * ss * snw[i]) * silu_f(zh[i]);
     }
+    if(getenv("ZDBG") && il==0) { char nm[64]; snprintf(nm,sizeof(nm),"norm_gdn-%d",il); dbg_stats(nm,attn_out,(int)value_dim); }
 
     /* output projection */
     ZTensor Wout = z_tensor_from_gguf(e->gguf, b->ssm_out);
     float *proj = e->xb; /* [n_embd] */
     z_matvec_f32(proj, &Wout, attn_out, (int64_t)n_embd);
+    if(getenv("ZDBG") && il==0) { char nm[64]; snprintf(nm,sizeof(nm),"linear_attn_out-%d",il); dbg_stats(nm,proj,(int)n_embd); }
 
     /* residual */
     for (uint32_t i = 0; i < n_embd; ++i) e->x[i] += proj[i];
+    if(getenv("ZDBG") && il==0) { char nm[64]; snprintf(nm,sizeof(nm),"attn_residual-%d",il); dbg_stats(nm,e->x,(int)n_embd); }
 }
 
 /* ---- Full attention ---- */
@@ -363,6 +383,7 @@ static void forward_attn_layer(ZEngine *e, const ZQwen35Block *b, int il, int po
 
     float *normed = e->xb;
     rms_norm_f32(normed, e->x, e->attn_norm_w + (size_t)il * n_embd, n_embd, c->rms_norm_eps);
+    if(getenv("ZDBG") && il==3) { char nm[64]; snprintf(nm,sizeof(nm),"attn_norm-%d",il); dbg_stats(nm,normed,n_embd); }
 
     /* Q projection: [n_embd, 2*head_dim*n_head] = [2048,8192] gives Q+gate */
     ZTensor Wq = z_tensor_from_gguf(e->gguf, b->attn_q);
@@ -375,6 +396,7 @@ static void forward_attn_layer(ZEngine *e, const ZQwen35Block *b, int il, int po
     float *v = e->ffn_buf;  /* 512 */
     z_matvec_f32(k, &Wk, normed, n_embd_head * n_kv_head);
     z_matvec_f32(v, &Wv, normed, n_embd_head * n_kv_head);
+    if(getenv("ZDBG") && il==3) { dbg_stats("Qcur_full-3", q_full, qgate_dim); dbg_stats("Kcur_raw-3", k, n_embd_head*n_kv_head); dbg_stats("Vcur-3", v, n_embd_head*n_kv_head); }
 
     /* split Q and gate */
     float *q = e->xb2; /* 4096 */
@@ -384,9 +406,8 @@ static void forward_attn_layer(ZEngine *e, const ZQwen35Block *b, int il, int po
         memcpy(gate_attn + h * n_embd_head, q_full + h * n_embd_head * 2 + n_embd_head, (size_t)n_embd_head * sizeof(float));
     }
 
-    /* QK norm per head (disabled: reference uses RMS norm here, but current impl
-     * causes pos>0 divergence; disabling yields plausible output. TODO: fix). */
-    if (0) {
+    /* QK norm per head (RMSNorm + weight), as reference does. */
+    {
         ZTensor Wqn = z_tensor_from_gguf(e->gguf, b->attn_q_norm);
         ZTensor Wkn = z_tensor_from_gguf(e->gguf, b->attn_k_norm);
         float qnw[256], knw[256];
@@ -394,21 +415,23 @@ static void forward_attn_layer(ZEngine *e, const ZQwen35Block *b, int il, int po
         dequant_f32_row(&Wkn, 0, knw);
         for (int h = 0; h < n_head; ++h) {
             float *qh = q + h * n_embd_head;
-            float ss = 0; for (int i = 0; i < n_embd_head; ++i) ss += qh[i]*qh[i];
+            float ss = 0.0f; for (int i = 0; i < n_embd_head; ++i) ss += qh[i]*qh[i];
             ss = 1.0f / sqrtf(ss / n_embd_head + c->rms_norm_eps);
             for (int i = 0; i < n_embd_head; ++i) qh[i] = qh[i] * ss * qnw[i];
         }
         for (int h = 0; h < n_kv_head; ++h) {
             float *kh = k + h * n_embd_head;
-            float ss = 0; for (int i = 0; i < n_embd_head; ++i) ss += kh[i]*kh[i];
+            float ss = 0.0f; for (int i = 0; i < n_embd_head; ++i) ss += kh[i]*kh[i];
             ss = 1.0f / sqrtf(ss / n_embd_head + c->rms_norm_eps);
             for (int i = 0; i < n_embd_head; ++i) kh[i] = kh[i] * ss * knw[i];
         }
     }
 
+    if(getenv("ZDBG") && il==3) { dbg_stats("Qcur_pre_rope-3", q, n_embd_head*n_head); dbg_stats("Kcur_pre_rope-3", k, n_embd_head*n_kv_head); }
     /* RoPE */
     rope_f32(q, n_head, n_embd_head, pos, (int)c->rope_dimension_count, c->rope_freq_base, c->rope_dimension_sections);
     rope_f32(k, n_kv_head, n_embd_head, pos, (int)c->rope_dimension_count, c->rope_freq_base, c->rope_dimension_sections);
+    if(getenv("ZDBG") && il==3) { dbg_stats("Qcur-3", q, n_embd_head*n_head); dbg_stats("Kcur-3", k, n_embd_head*n_kv_head); }
 
     /* store KV */
     ZKVCache *kv = &e->kv[il];
@@ -438,9 +461,6 @@ static void forward_attn_layer(ZEngine *e, const ZQwen35Block *b, int il, int po
         /* if pos >= 4096, compute without storing all scores - rare; simple loop */
         if (pos < maxp) {
             softmax_f32(scores, pos + 1);
-            if (getenv("ADBG") && il == 3 && h < 2) {
-                fprintf(stderr,"ADBG il3 pos=%d h=%d score0=%g score1=%g\n", pos, h, scores[0], (pos>=1?scores[1]:-1.0f));
-            }
             for (int i = 0; i < head_dim; ++i) oh[i] = 0.0f;
             for (int t = 0; t <= pos; ++t) {
                 const float *vh_t = kv->v + ((size_t)kvh * kv->max_ctx + t) * head_dim;
@@ -474,16 +494,20 @@ static void forward_attn_layer(ZEngine *e, const ZQwen35Block *b, int il, int po
         }
     }
 
+    if(getenv("ZDBG") && il==3) dbg_stats("attn_pregate-3", attn_out, n_head*n_embd_head);
     /* gate: sigmoid(gate) * attn_out */
     for (int i = 0; i < n_head * n_embd_head; ++i) {
         attn_out[i] *= 1.0f / (1.0f + expf(-gate_attn[i]));
     }
+    if(getenv("ZDBG") && il==3) dbg_stats("attn_gated-3", attn_out, n_head*n_embd_head);
 
     /* output projection */
     ZTensor Wo = z_tensor_from_gguf(e->gguf, b->attn_output);
     float *proj = e->gate_buf; /* [n_embd] */
     z_matvec_f32(proj, &Wo, attn_out, (int64_t)n_embd);
+    if(getenv("ZDBG") && il==3) dbg_stats("attn_output-3", proj, (int)n_embd);
     for (uint32_t i = 0; i < n_embd; ++i) e->x[i] += proj[i];
+    if(getenv("ZDBG") && il==3) dbg_stats("attn_residual-3", e->x, (int)n_embd);
 }
 
 /* ---- FFN / MoE ---- */
@@ -583,6 +607,7 @@ int z_engine_forward(ZEngine *e, int32_t token, int pos, float *logits_out) {
         if (b->is_recurrent) forward_gdn_layer(e, b, (int)il);
         else forward_attn_layer(e, b, (int)il, pos);
         forward_ffn_layer(e, b, (int)il);
+        if (getenv("ZDBG") && (il==0 || il==3)) { char nm[64]; snprintf(nm,sizeof(nm),"l_out-%u",il); dbg_stats(nm,e->x,(int)e->n_embd); }
     }
 
     /* final norm */

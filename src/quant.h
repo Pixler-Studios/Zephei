@@ -16,10 +16,10 @@ typedef uint16_t z_fp16_t;
 
 /* GGUF/ggml block layouts - must match ggml-common.h exactly. */
 typedef struct { z_fp16_t d; uint8_t qs[Z_QK8_0]; } z_block_q8_0;
-typedef struct { z_fp16_t d; z_fp16_t dmin; uint8_t scales[12]; uint8_t qs[Z_QK_K/2]; } z_block_q4_K;
+typedef struct { union { struct { z_fp16_t d; z_fp16_t dmin; }; z_fp16_t dm[2]; }; uint8_t scales[12]; uint8_t qs[Z_QK_K/2]; } z_block_q4_K;
 typedef struct { uint8_t hmask[Z_QK_K/8]; uint8_t qs[Z_QK_K/4]; uint8_t scales[12]; z_fp16_t d; } z_block_q3_K;
 typedef struct { uint8_t ql[Z_QK_K/2]; uint8_t qh[Z_QK_K/4]; int8_t scales[Z_QK_K/16]; z_fp16_t d; } z_block_q6_K;
-typedef struct { z_fp16_t d; uint16_t qs[Z_QK_K/8]; } z_block_iq3_xxs;
+typedef struct { z_fp16_t d; uint8_t qs[3*Z_QK_K/8]; } z_block_iq3_xxs;
 typedef struct { z_fp16_t d; uint16_t scales_h; uint8_t scales_l[Z_QK_K/64]; uint8_t qs[Z_QK_K/2]; } z_block_iq4_xs;
 typedef struct { float d; int8_t qs[Z_QK_K]; int16_t bsums[Z_QK_K/16]; } z_block_q8_K;
 

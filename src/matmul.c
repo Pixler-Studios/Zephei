@@ -1,8 +1,15 @@
+#define _GNU_SOURCE
 #include "matmul.h"
 #include "quant.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <stdatomic.h>
+
+static int g_threads = 1;
+void z_set_threads(int n) { g_threads = (n > 0) ? n : 1; }
+int z_get_threads(void) { return g_threads; }
 
 static void quantize_x_q8_k(const float *x, int n, z_block_q8_K *out) {
     z_quantize_row_q8_K_ref(x, out, n);
@@ -67,18 +74,28 @@ void z_matvec_f32(float *restrict y, const ZTensor *W, const float *restrict x, 
     const int n = (int)z_tensor_cols(W);
     const int needs_q8k = (W->type == Z_TYPE_Q4_K || W->type == Z_TYPE_Q3_K || W->type == Z_TYPE_Q6_K ||
                            W->type == Z_TYPE_IQ3_XXS || W->type == Z_TYPE_IQ4_XS);
+    z_block_q8_K xqk_stack[32]; /* up to 8192 */
+    z_block_q8_0 xq0_stack[256];
     void *xq = NULL;
+    void *heap = NULL;
     if (needs_q8k) {
-        xq = malloc((size_t)(n / Z_QK_K) * sizeof(z_block_q8_K));
+        size_t nb = (size_t)(n / Z_QK_K);
+        if (nb <= 32) xq = xqk_stack;
+        else { heap = malloc(nb * sizeof(z_block_q8_K)); xq = heap; }
         if (!xq) return;
         quantize_x_q8_k(x, n, (z_block_q8_K *)xq);
     } else if (W->type == Z_TYPE_Q8_0) {
-        xq = malloc((size_t)(n / Z_QK8_0) * sizeof(z_block_q8_0));
+        size_t nb = (size_t)(n / Z_QK8_0);
+        if (nb <= 256) xq = xq0_stack;
+        else { heap = malloc(nb * sizeof(z_block_q8_0)); xq = heap; }
         if (!xq) return;
         quantize_x_q8_0(x, n, (z_block_q8_0 *)xq);
     }
+    int nth = g_threads;
+    if (nth < 1) nth = 1;
+    #pragma omp parallel for schedule(static) num_threads(nth) if(nrows > 256)
     for (int64_t r = 0; r < nrows; ++r) dot_row(n, &y[r], W, r, xq, x);
-    free(xq);
+    free(heap);
 }
 
 void z_matvec_f32_rows(float *restrict y, const ZTensor *W, const float *restrict x,

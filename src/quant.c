@@ -208,18 +208,20 @@ void z_dequant_row_iq3_xxs(const void *restrict vx, float *restrict y, int64_t k
     const int nb = (int)(k / Z_QK_K);
     for (int i = 0; i < nb; ++i) {
         const float d = z_fp16_to_f32(x[i].d);
+        const uint8_t *qs = (const uint8_t *)x[i].qs;
+        const uint8_t *scales_and_signs = qs + Z_QK_K/4;
         float *yy = y + i*Z_QK_K;
-        for (int ib32 = 0; ib32 < 8; ++ib32) {
-            const uint8_t *qs = (const uint8_t *)(x[i].qs + 2*ib32);
-            const uint32_t aux32 = *(const uint32_t *)qs;
-            const float db = d * (0.5f + ((aux32 >> 28) & 0xF)) * 0.5f;
+        for (int ib32 = 0; ib32 < Z_QK_K/32; ++ib32) {
+            uint32_t aux32;
+            memcpy(&aux32, scales_and_signs + 4*ib32, sizeof(uint32_t));
+            const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
             for (int l = 0; l < 4; ++l) {
                 const uint8_t signs = ksigns_iq2xs[(aux32 >> (7*l)) & 127];
-                const uint8_t *g1 = (const uint8_t *)&iq3xxs_grid[qs[2*l+0]];
-                const uint8_t *g2 = (const uint8_t *)&iq3xxs_grid[qs[2*l+1]];
+                const uint8_t *g1 = (const uint8_t *)(iq3xxs_grid + qs[ib32*8 + 2*l+0]);
+                const uint8_t *g2 = (const uint8_t *)(iq3xxs_grid + qs[ib32*8 + 2*l+1]);
                 for (int j = 0; j < 4; ++j) {
-                    yy[j+0] = db * (float)((int)g1[j] - 32) * ((signs & kmask_iq2xs[j+0]) ? -1.f : 1.f);
-                    yy[j+4] = db * (float)((int)g2[j] - 32) * ((signs & kmask_iq2xs[j+4]) ? -1.f : 1.f);
+                    yy[j+0] = db * (float)g1[j] * ((signs & kmask_iq2xs[j+0]) ? -1.f : 1.f);
+                    yy[j+4] = db * (float)g2[j] * ((signs & kmask_iq2xs[j+4]) ? -1.f : 1.f);
                 }
                 yy += 8;
             }
@@ -233,15 +235,17 @@ void z_dequant_row_iq4_xs(const void *restrict vx, float *restrict y, int64_t k)
     for (int i = 0; i < nb; ++i) {
         const float d = z_fp16_to_f32(x[i].d);
         float *yy = y + i*Z_QK_K;
+        const uint8_t *qs = x[i].qs;
         const uint16_t sh = x[i].scales_h;
         for (int ib = 0; ib < Z_QK_K/32; ++ib) {
-            const uint8_t ls = (uint8_t)(((x[i].scales_l[ib/2] >> (4*(ib%2))) & 0xF) | (((sh >> (2*ib)) & 3) << 4));
-            const float dl = d * (0.5f + (ls & 0x3F)) * 0.5f;
-            const uint8_t *qs = x[i].qs + 16*ib;
-            for (int j = 0; j < 16; ++j) yy[j] = dl * (float)kvalues_iq4nl[qs[j] & 0xF];
-            yy += 16;
-            for (int j = 0; j < 16; ++j) yy[j] = dl * (float)kvalues_iq4nl[qs[j] >> 4];
-            yy += 16;
+            const int ls = ((x[i].scales_l[ib/2] >> (4*(ib%2))) & 0xF) | (((sh >> (2*ib)) & 3) << 4);
+            const float dl = d * (float)(ls - 32);
+            for (int j = 0; j < 16; ++j) {
+                yy[j + 0]  = dl * (float)kvalues_iq4nl[qs[j] & 0xF];
+                yy[j + 16] = dl * (float)kvalues_iq4nl[qs[j] >>  4];
+            }
+            qs += 16;
+            yy += 32;
         }
     }
 }
@@ -298,7 +302,7 @@ void z_vec_dot_q8_0_q8_0(int n, float *restrict s, const void *restrict vx, cons
     double acc = 0.0;
     for (int i = 0; i < nb; ++i) {
         int sumi = 0;
-        for (int j = 0; j < Z_QK8_0; ++j) sumi += (int)x[i].qs[j] * (int)y[i].qs[j];
+        for (int j = 0; j < Z_QK8_0; ++j) sumi += (int)(int8_t)x[i].qs[j] * (int)(int8_t)y[i].qs[j];
         acc += (double)z_fp16_to_f32(x[i].d) * (double)z_fp16_to_f32(y[i].d) * (double)sumi;
     }
     *s = (float)acc;

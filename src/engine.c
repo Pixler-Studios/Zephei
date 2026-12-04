@@ -257,6 +257,7 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
         float sp = a > 20.0f ? a : logf(1.0f + expf(a)); /* softplus */
         g[i] = A[i] * sp; /* A is already -exp(A_log) in ggml? check */
     }
+    if(getenv("ZDBG") && il==0) { dbg_stats("alpha-0", alpha, n_v_heads); dbg_stats("beta-0", beta, n_v_heads); dbg_stats("gate-0", g, n_v_heads); }
 
     /* conv1d: ggml layout [d_conv, conv_channels], dim0 contiguous.
        conv state stores last (d_conv-1) tokens: [d_conv-1, conv_channels]. */
@@ -293,6 +294,7 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
     float *q_conv = conv_out;
     float *k_conv = conv_out + key_dim;
     float *v_conv = conv_out + key_dim * 2;
+    if(getenv("ZDBG") && il==0) { dbg_stats("conv_output_silu-0", conv_out, (int)conv_channels); dbg_stats("q_conv-0", q_conv, (int)key_dim); dbg_stats("k_conv-0", k_conv, (int)key_dim); dbg_stats("v_conv_predelta-0", v_conv, (int)value_dim); }
 
     /* GDN q/k L2 norm: x / sqrt(sum(x^2) + eps) (no weights). ref build_gdn_l2_norm */
     {
@@ -307,6 +309,7 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
             for (int i = 0; i < head_k_dim; ++i) { qh[i] = qh[i] * nq; kh[i] = kh[i] * nk; }
         }
     }
+    if(getenv("ZDBG") && il==0) { dbg_stats("q_conv_predelta-0", q_conv, (int)key_dim); dbg_stats("k_conv_predelta-0", k_conv, (int)key_dim); }
 
 
     /* gated delta net recurrence: state [n_v_heads, head_v_dim, head_k_dim] */
@@ -314,7 +317,7 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
     float *output = e->qkv; /* reuse for output [4096] */
     const float scale = 1.0f / sqrtf((float)head_v_dim);
     for (int hv = 0; hv < n_v_heads; ++hv) {
-        int hk = hv / (n_v_heads / n_k_heads); /* GQA: 32 v heads / 16 k heads = 2 */
+        int hk = hv % n_k_heads; /* GQA mapping matches ggml gated_delta_net */
         float *s = state + (size_t)hv * head_v_dim * head_k_dim;
         const float *q = q_conv + hk * head_k_dim;
         const float *k = k_conv + hk * head_k_dim;

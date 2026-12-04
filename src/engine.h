@@ -51,6 +51,16 @@ struct ZEngine {
     float *ffn_buf;
     float *logits; /* [n_vocab] */
 
+    /* MoE scratch (pre-allocated) */
+    float *router_logits; /* [n_expert] */
+    float *moe_out;       /* [n_embd] */
+    float *gtmp;          /* [ff_dim] */
+    float *utmp;          /* [ff_dim] */
+    float *atmp;          /* [ff_dim] */
+    float *dtmp;          /* [n_embd] */
+    void  *xq_buf;        /* quantized activation buffer */
+    size_t xq_buf_cap;
+
     /* per-layer states */
     ZRecurrentState *rstate; /* [n_layer_all] */
     ZKVCache *kv;            /* [n_layer_all] */

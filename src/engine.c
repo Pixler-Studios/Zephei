@@ -64,7 +64,15 @@ int z_engine_init(ZEngine *e, const ZGguf *g, int ctx_len, char *err, size_t err
     e->output_norm_w = (float *)calloc(e->n_embd, sizeof(float));
     e->attn_norm_w = (float *)calloc((size_t)e->n_layer_all * e->n_embd, sizeof(float));
     e->post_attn_norm_w = (float *)calloc((size_t)e->n_layer_all * e->n_embd, sizeof(float));
-    if (!e->x||!e->xb||!e->xb2||!e->residual||!e->qkv||!e->gate_buf||!e->ffn_buf||!e->logits||!e->rstate||!e->kv||!e->output_norm_w||!e->attn_norm_w||!e->post_attn_norm_w) {
+    e->router_logits = (float *)calloc(e->model.cfg.expert_count, sizeof(float));
+    e->moe_out = (float *)calloc(e->n_embd, sizeof(float));
+    e->gtmp = (float *)calloc(e->model.cfg.expert_ff_length, sizeof(float));
+    e->utmp = (float *)calloc(e->model.cfg.expert_ff_length, sizeof(float));
+    e->atmp = (float *)calloc(e->model.cfg.expert_ff_length, sizeof(float));
+    e->dtmp = (float *)calloc(e->n_embd, sizeof(float));
+    e->xq_buf_cap = (size_t)(8192 / 256) * 292; /* enough for 8192 elems as q8_k */
+    e->xq_buf = malloc(e->xq_buf_cap);
+    if (!e->x||!e->xb||!e->xb2||!e->residual||!e->qkv||!e->gate_buf||!e->ffn_buf||!e->logits||!e->rstate||!e->kv||!e->output_norm_w||!e->attn_norm_w||!e->post_attn_norm_w||!e->router_logits||!e->moe_out||!e->gtmp||!e->utmp||!e->atmp||!e->dtmp||!e->xq_buf) {
         snprintf(err, err_size, "oom engine"); z_engine_free(e); return -1;
     }
 
@@ -116,6 +124,7 @@ void z_engine_free(ZEngine *e) {
     }
     free(e->rstate); free(e->kv);
     free(e->output_norm_w); free(e->attn_norm_w); free(e->post_attn_norm_w);
+    free(e->router_logits); free(e->moe_out); free(e->gtmp); free(e->utmp); free(e->atmp); free(e->dtmp); free(e->xq_buf);
     memset(e, 0, sizeof(*e));
 }
 
@@ -322,21 +331,20 @@ static void forward_gdn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
         const float *q = q_conv + hk * head_k_dim;
         const float *k = k_conv + hk * head_k_dim;
         const float *v = v_conv + hv * head_v_dim;
-        float bg = g[hv];
-        float bb = beta[hv];
-        /* decay */
-        float decay = expf(bg);
-        for (int i = 0; i < head_v_dim * head_k_dim; ++i) s[i] *= decay;
-        /* delta[j] = (v[j] - sum_i s[j*d+i]*k[i]) * beta */
+        const float decay = expf(g[hv]);
+        const float bb = beta[hv];
         for (int j = 0; j < head_v_dim; ++j) {
-            float sum = 0.0f;
             float *sj = s + j * head_k_dim;
+            float sum = 0.0f;
             for (int i = 0; i < head_k_dim; ++i) sum += sj[i] * k[i];
-            float delta = (v[j] - sum) * bb;
-            for (int i = 0; i < head_k_dim; ++i) sj[i] += k[i] * delta;
-            /* output[j] = sum_i s[j*d+i] * q[i] * scale */
+            sum *= decay;
+            const float delta = (v[j] - sum) * bb;
             float o = 0.0f;
-            for (int i = 0; i < head_k_dim; ++i) o += sj[i] * q[i];
+            for (int i = 0; i < head_k_dim; ++i) {
+                float sij = sj[i] * decay + k[i] * delta;
+                sj[i] = sij;
+                o += sij * q[i];
+            }
             output[hv * head_v_dim + j] = o * scale;
         }
     }
@@ -531,7 +539,7 @@ static void forward_ffn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
 
     /* router */
     ZTensor Wrouter = z_tensor_from_gguf(e->gguf, b->ffn_gate_inp);
-    float *router_logits = (float *)malloc((size_t)n_expert * sizeof(float));
+    float *router_logits = e->router_logits;
     z_matvec_f32(router_logits, &Wrouter, normed, n_expert);
     /* softmax over all experts */
     softmax_f32(router_logits, n_expert);
@@ -553,26 +561,33 @@ static void forward_ffn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
     ZTensor Wg = z_tensor_from_gguf(e->gguf, b->ffn_gate_exps);
     ZTensor Wu = z_tensor_from_gguf(e->gguf, b->ffn_up_exps);
     ZTensor Wd = z_tensor_from_gguf(e->gguf, b->ffn_down_exps);
-    float *moe_out = (float *)calloc(n_embd, sizeof(float));
-    float *gtmp = (float *)malloc((size_t)ff_dim * sizeof(float));
-    float *utmp = (float *)malloc((size_t)ff_dim * sizeof(float));
-    float *atmp = (float *)malloc((size_t)ff_dim * sizeof(float));
-    float *dtmp = (float *)malloc((size_t)n_embd * sizeof(float));
+    float *moe_out = e->moe_out;
+    memset(moe_out, 0, (size_t)n_embd * sizeof(float));
+    float *gtmp = e->gtmp;
+    float *utmp = e->utmp;
+    float *atmp = e->atmp;
+    float *dtmp = e->dtmp;
+
+    /* Pre-quantize normed once for gate/up (same type expected for both). */
+    size_t xq_norm_n = z_quantize_for_matvec(&Wg, normed, e->xq_buf, e->xq_buf_cap);
+    const void *xq_norm = (xq_norm_n > 0) ? e->xq_buf : (const void *)normed;
+
     for (int k = 0; k < n_used; ++k) {
         int ex = topk[k];
-        /* expert tensors are 3D [in, ff, n_experts] in GGUF? check: [2048,512,256] */
-        /* z_tensor_row uses nb[1]=cols/block*bsz; for 3D, row r in dim1 means offset r*nb[1] but also need dim2 */
-        /* For 3D [d0,d1,d2], expert e is slice at d2=e: base = data + e*nb[2] */
         const uint8_t *gbase = (const uint8_t *)Wg.data + (size_t)ex * (size_t)Wg.nb[2];
         const uint8_t *ubase = (const uint8_t *)Wu.data + (size_t)ex * (size_t)Wu.nb[2];
         const uint8_t *dbase = (const uint8_t *)Wd.data + (size_t)ex * (size_t)Wd.nb[2];
         ZTensor Wge = Wg; Wge.data = gbase; Wge.ne[2] = 1;
         ZTensor Wue = Wu; Wue.data = ubase; Wue.ne[2] = 1;
         ZTensor Wde = Wd; Wde.data = dbase; Wde.ne[2] = 1;
-        z_matvec_f32(gtmp, &Wge, normed, ff_dim);
-        z_matvec_f32(utmp, &Wue, normed, ff_dim);
+        z_matvec_f32_pre(gtmp, &Wge, xq_norm, normed, ff_dim);
+        z_matvec_f32_pre(utmp, &Wue, xq_norm, normed, ff_dim);
         ffn_silu(atmp, gtmp, utmp, ff_dim);
-        z_matvec_f32(dtmp, &Wde, atmp, (int64_t)n_embd);
+        /* pre-quantize activation for down projection (separate buffer to preserve xq_norm) */
+        z_block_q8_K xq_act_buf[4]; /* ff_dim up to 1024 */
+        size_t xq_act_n = z_quantize_for_matvec(&Wde, atmp, xq_act_buf, sizeof(xq_act_buf));
+        const void *xq_act = (xq_act_n > 0) ? (const void *)xq_act_buf : (const void *)atmp;
+        z_matvec_f32_pre(dtmp, &Wde, xq_act, atmp, (int64_t)n_embd);
         float w = topw[k];
         for (uint32_t i = 0; i < n_embd; ++i) { moe_out[i] += w * dtmp[i]; }
     }
@@ -582,10 +597,15 @@ static void forward_ffn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
         ZTensor Wgs = z_tensor_from_gguf(e->gguf, b->ffn_gate_shexp);
         ZTensor Wus = z_tensor_from_gguf(e->gguf, b->ffn_up_shexp);
         ZTensor Wds = z_tensor_from_gguf(e->gguf, b->ffn_down_shexp);
-        z_matvec_f32(gtmp, &Wgs, normed, ff_dim);
-        z_matvec_f32(utmp, &Wus, normed, ff_dim);
+        /* shared expert may have different type than routed; quantize accordingly */
+        size_t xq_s_n = z_quantize_for_matvec(&Wgs, normed, e->xq_buf, e->xq_buf_cap);
+        const void *xq_s = (xq_s_n > 0) ? e->xq_buf : (const void *)normed;
+        z_matvec_f32_pre(gtmp, &Wgs, xq_s, normed, ff_dim);
+        z_matvec_f32_pre(utmp, &Wus, xq_s, normed, ff_dim);
         ffn_silu(atmp, gtmp, utmp, ff_dim);
-        z_matvec_f32(dtmp, &Wds, atmp, (int64_t)n_embd);
+        size_t xq_sd_n = z_quantize_for_matvec(&Wds, atmp, e->xq_buf, e->xq_buf_cap);
+        const void *xq_sd = (xq_sd_n > 0) ? e->xq_buf : (const void *)atmp;
+        z_matvec_f32_pre(dtmp, &Wds, xq_sd, atmp, (int64_t)n_embd);
         /* shared expert gate */
         float sg = 0.0f;
         ZTensor Wsg = z_tensor_from_gguf(e->gguf, b->ffn_gate_inp_shexp);
@@ -595,8 +615,6 @@ static void forward_ffn_layer(ZEngine *e, const ZQwen35Block *b, int il) {
     }
 
     for (uint32_t i = 0; i < n_embd; ++i) e->x[i] += moe_out[i];
-
-    free(router_logits); free(moe_out); free(gtmp); free(utmp); free(atmp); free(dtmp);
 }
 
 int z_engine_forward(ZEngine *e, int32_t token, int pos, float *logits_out) {
